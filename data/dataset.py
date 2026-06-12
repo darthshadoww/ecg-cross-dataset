@@ -90,3 +90,39 @@ class PTBXLNpyDataset(Dataset):
             x    = (x - mean) / std
 
         return torch.from_numpy(x)
+
+
+# --- ADDED: Label Harmonization & CV Logic ---
+from iterstrat.ml_stratifiers import MultilabelStratifiedKFold
+import pandas as pd
+
+CHINA_SNOMED_TO_PTBXL = {
+    '426783006': 'NORM', # Sinus Rhythm
+    '164865005': 'MI',   # Myocardial Infarction
+    '164861001': 'MI',   # Myocardial Ischemia
+    '429622005': 'STTC', # ST Depression
+    '164934002': 'STTC', # T wave change
+    '164931005': 'STTC', # ST elevation
+    '164909002': 'CD',   # Left Bundle Branch Block
+    '59118001': 'CD',    # Right Bundle Branch Block
+    '270492004': 'CD',   # 1st degree AV block
+    '164873001': 'HYP',  # Left Ventricular Hypertrophy
+    '89792004': 'HYP'    # Right Ventricular Hypertrophy
+}
+
+PTBXL_CLASSES = ['NORM', 'MI', 'STTC', 'CD', 'HYP']
+
+def get_patient_stratified_folds(df, n_splits=5):
+    mskf = MultilabelStratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+    patient_df = df.groupby('patient_id')[PTBXL_CLASSES].max().reset_index()
+    X_patients = patient_df['patient_id'].values
+    Y_patients = patient_df[PTBXL_CLASSES].values
+
+    folds = []
+    for train_idx, val_idx in mskf.split(X_patients, Y_patients):
+        train_patients = X_patients[train_idx]
+        val_patients = X_patients[val_idx]
+        train_indices = df.index[df['patient_id'].isin(train_patients)].tolist()
+        val_indices = df.index[df['patient_id'].isin(val_patients)].tolist()
+        folds.append((train_indices, val_indices))
+    return folds

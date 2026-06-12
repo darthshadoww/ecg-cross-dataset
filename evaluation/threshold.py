@@ -43,3 +43,28 @@ def tune_thresholds(
                 best_f1, best[c] = f1, float(t)
 
     return best
+
+
+import numpy as np
+from sklearn.metrics import f1_score
+
+def find_optimal_thresholds(y_true, y_prob, num_classes=5):
+    """
+    Finds the optimal threshold per class maximizing the F1-score.
+    Grid search from 0.05 to 0.95 with step 0.05.
+    """
+    thresholds = np.arange(0.05, 1.00, 0.05)
+    optimal_thresh = np.zeros(num_classes)
+
+    for c in range(num_classes):
+        best_f1 = -1.0
+        best_t = 0.5
+        for t in thresholds:
+            preds = (y_prob[:, c] >= t).astype(int)
+            score = f1_score(y_true[:, c], preds)
+            if score > best_f1:
+                best_f1 = score
+                best_t = t
+        optimal_thresh[c] = best_t
+
+    return optimal_thresh

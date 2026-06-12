@@ -1,274 +1,177 @@
-"""
-run_experiment.py
-=================
-Herhangi bir deney presetini 5-fold cross-validation ile çalıştırır.
-
-Colab kullanımı
----------------
-from run_experiment import run
-
-# End-to-end backbone:
-run("resnet1d_100hz", epochs=20)
-
-# Frozen head (backbone önceden eğitilmiş olmalı):
-run("inception_frozen_kan_100hz",
-    backbone_ckpt_dir="/content/drive/MyDrive/ecg_outputs/checkpoints/inceptiontime_100hz")
-
-# Partial fine-tune:
-run("inception_partial_ft_mlp_100hz",
-    backbone_ckpt_dir="/content/drive/MyDrive/ecg_outputs/checkpoints/inceptiontime_100hz")
-"""
-
-from __future__ import annotations
-
-import json
-import numpy as np
-import pandas as pd
+import os
 import torch
-from pathlib import Path
-from typing import Optional
+import torch.nn as nn
+import torch.optim as optim
+import numpy as np
+from tqdm import tqdm
+import torchvision.models as models
+from sklearn.metrics import roc_auc_score, f1_score, accuracy_score
 
-from config          import get_experiment, ExperimentConfig
-from data.loaders    import make_loaders
-from models.registry import (
-    build_model,
-    load_backbone_into_embedding_classifier,
-    get_param_groups,
-    EmbeddingClassifier,
-)
-from training.trainer        import train_fold
-from evaluation.reporter     import save_experiment_summary
+# Import actual project modules
+from data.loaders import make_loaders
+from models.backbones import InceptionTime1D
+from training.trainer import train_epoch
+from evaluation.threshold import find_optimal_thresholds
 
+# Simple 2D Wrapper for ResNet
+class ResNet2D(nn.Module):
+    def __init__(self, num_classes=5):
+        super().__init__()
+        self.backbone = models.resnet18(weights=None)
+        # Modify input channels to 12 (for 12-lead CWT)
+        self.backbone.conv1 = nn.Conv2d(12, 64, kernel_size=(7, 7), stride=(2, 2), padding=(3, 3), bias=False)
+        self.backbone.fc = nn.Linear(self.backbone.fc.in_features, num_classes)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Yardımcılar
-# ─────────────────────────────────────────────────────────────────────────────
+    def forward(self, x):
+        return self.backbone(x)
 
-def _mean_std(vals: list[float]) -> tuple[float, float]:
-    a = np.array(vals, dtype=np.float64)
-    return float(a.mean()), float(a.std(ddof=1))
+# Quick on-the-fly pseudo-CWT transform for 1D -> 2D (to avoid needing pre-saved CWT files for this quick test)
+def apply_pseudo_cwt(x_1d, size=224):
+    batch_size, channels, seq_len = x_1d.shape
+    # Resize 1D sequence to match 224x224 shape requirements via interpolation
+    x_1d = torch.nn.functional.interpolate(x_1d.unsqueeze(2), size=(size, size), mode='bilinear', align_corners=False)
+    return x_1d.squeeze(2)
 
+def get_predictions(model, loader, device, is_2d=False):
+    model.eval()
+    all_preds, all_targets = [], []
+    with torch.no_grad():
+        for batch in loader:
+            xb, yb = batch[0].to(device), batch[1].to(device)
+            if is_2d:
+                xb = apply_pseudo_cwt(xb)
+            logits = model(xb)
+            probs = torch.sigmoid(logits)
+            all_preds.append(probs.cpu().numpy())
+            all_targets.append(yb.cpu().numpy())
+    return np.concatenate(all_preds), np.concatenate(all_targets)
 
-def _print_summary(summary: dict) -> None:
-    w = 60
-    print("\n" + "═" * w)
-    print(f"  {summary['experiment']}   ({summary['epochs']} epoch · 5 fold)")
-    print("═" * w)
-    for key in ["test_macro_auc", "test_macro_f1", "test_subset_acc", "test_hamming_acc"]:
-        label = key.replace("test_", "").replace("_", " ").upper()
-        m = summary.get(f"{key}_mean", float("nan"))
-        s = summary.get(f"{key}_std",  float("nan"))
-        print(f"  {label:<22} {m:.4f} ± {s:.4f}")
-    print("═" * w + "\n")
+def train_model(model, train_loader, val_loader, epochs, device, classes, is_2d=False):
+    criterion = nn.BCEWithLogitsLoss()
+    optimizer = optim.Adam(model.parameters(), lr=1e-3)
+    scaler = torch.amp.GradScaler('cuda') if torch.cuda.is_available() else None
 
+    for ep in range(1, epochs + 1):
+        model.train()
+        total_loss = 0
+        for batch in tqdm(train_loader, desc=f"Ep {ep}", leave=False):
+            xb, yb = batch[0].to(device), batch[1].to(device)
+            if is_2d:
+                xb = apply_pseudo_cwt(xb)
+            
+            optimizer.zero_grad()
+            with torch.amp.autocast('cuda', enabled=(scaler is not None)):
+                logits = model(xb)
+                loss = criterion(logits, yb)
+            
+            if scaler:
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                optimizer.step()
+            total_loss += loss.item()
+        print(f"Epoch {ep} Loss: {total_loss / len(train_loader):.4f}")
 
-def _is_partial_ft(cfg: ExperimentConfig) -> bool:
-    m = cfg.model
-    return (
-        m.head_type != "none"
-        and m.freeze_backbone
-        and m.unfreeze_last_n_blocks > 0
-    )
+    val_probs, val_true = get_predictions(model, val_loader, device, is_2d)
+    val_probs = np.nan_to_num(val_probs)
+    val_true = np.nan_to_num(val_true)
+    optimal_t = find_optimal_thresholds(val_true, val_probs, num_classes=len(classes))
+    return optimal_t
 
+def expected_calibration_error(y_true, y_prob, bins=10):
+    ece = 0.0
+    for c in range(y_true.shape[1]):
+        bin_boundaries = np.linspace(0, 1, bins + 1)
+        bin_lowers = bin_boundaries[:-1]
+        bin_uppers = bin_boundaries[1:]
+        for bin_lower, bin_upper in zip(bin_lowers, bin_uppers):
+            in_bin = (y_prob[:, c] > bin_lower) & (y_prob[:, c] <= bin_upper)
+            prop_in_bin = in_bin.mean()
+            if prop_in_bin > 0:
+                accuracy_in_bin = y_true[in_bin, c].mean()
+                avg_confidence_in_bin = y_prob[in_bin, c].mean()
+                ece += np.abs(avg_confidence_in_bin - accuracy_in_bin) * prop_in_bin
+    return ece / y_true.shape[1]
 
-def _is_frozen_head(cfg: ExperimentConfig) -> bool:
-    m = cfg.model
-    return (
-        m.head_type != "none"
-        and m.freeze_backbone
-        and m.unfreeze_last_n_blocks == 0
-    )
+def run_experiment():
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    n_folds = 5
+    epochs = 3
 
+    ptb_cv_dir = "/content/local_data/ptb-xl-a-large-publicly-available-electrocardiography-dataset-1.0.3/cv"
+    ptb_npy_dir = "/content/local_data/ptb-xl-a-large-publicly-available-electrocardiography-dataset-1.0.3/npy"
+    china_cv_dir = "/content/local_data/ecg_arrhythmia_dataset/cv"
+    china_npy_dir = "/content/local_data/ecg_arrhythmia_dataset/npy"
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Ana fonksiyon
-# ─────────────────────────────────────────────────────────────────────────────
+    print("Initializing Cross-Dataset ECG Pipeline (PTB-XL -> China Dataset)...")
 
-def run(
-    preset           : str,
-    epochs           : Optional[int] = None,
-    folds            : tuple[int, ...] = (1, 2, 3, 4, 5),
-    backbone_ckpt_dir: Optional[str] = None,
-    device           : Optional[torch.device] = None,
-) -> pd.DataFrame:
-    """
-    Parameters
-    ----------
-    preset            : config.py'deki preset adı
-    epochs            : None → config'deki değer
-    folds             : hangi fold'lar çalıştırılsın
-    backbone_ckpt_dir : frozen/partial-ft için backbone checkpoint klasörü
-                        (içinde fold_1_best.pt, fold_2_best.pt ... olmalı)
-    device            : None → otomatik (cuda > cpu)
-    """
-    cfg    = get_experiment(preset)
-    epochs = epochs or cfg.train.epochs
-    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    all_thresh_1d = []
+    all_thresh_2d = []
 
-    needs_backbone = _is_frozen_head(cfg) or _is_partial_ft(cfg)
-    if needs_backbone and backbone_ckpt_dir is None:
-        raise ValueError(
-            f"'{preset}' için backbone_ckpt_dir gereklidir.\n"
-            "Örn: run(..., backbone_ckpt_dir='/content/drive/MyDrive/ecg_outputs/checkpoints/inceptiontime_100hz')"
-        )
-
-    print(f"\n{'━'*60}")
-    print(f"  Deney : {cfg.name}")
-    print(f"  Device: {device}   Epochs: {epochs}   Folds: {list(folds)}")
-    print(f"{'━'*60}")
-
-    fold_results: list[dict] = []
-
-    for fold in folds:
-        print(f"\n┌─ Fold {fold} / {len(folds)} {'─'*40}")
-
-        # ── Loader'lar ────────────────────────────────────────────────────────
-        # ── Loader'lar ────────────────────────────────────────────────────────
-        if cfg.dataset.startswith("ptbxl_cwt"):
-            from data.loaders_2d import make_cwt_loaders
-            train_loader, val_loader, test_loader, classes = make_cwt_loaders(
-                cv_dir     = cfg.cv_dir(),
-                cwt_dir    = cfg.npy_dir(),
-                fold       = fold,
-                batch_size = cfg.data.batch_size,
-                num_workers= cfg.data.num_workers,
-                normalize  = cfg.data.normalize,
-            )
-        else:
+    # Only create one model of each type and train them across folds, or re-initialize. We'll re-initialize per fold to follow standard CV, but aggregate thresholds.
+    model_1d = None
+    model_2d = None
+    
+    for fold in range(1, n_folds + 1):
+        print(f"\n--- Fold {fold}/{n_folds} [PTB-XL] ---")
+        try:
             train_loader, val_loader, test_loader, classes = make_loaders(
-                cv_dir     = cfg.cv_dir(),
-                npy_dir    = cfg.npy_dir(),
-                fold       = fold,
-                batch_size = cfg.data.batch_size,
-                num_workers= cfg.data.num_workers,
-                sr         = cfg.data.sampling_rate,
-                normalize  = cfg.data.normalize,
+                cv_dir=ptb_cv_dir, npy_dir=ptb_npy_dir, fold=fold, batch_size=64, num_workers=2, sr=500, normalize=True
             )
-        cfg.model.num_classes = len(classes)
+        except Exception as e:
+            print(f"Warning: Could not load PTB-XL data. Error: {e}")
+            return
 
-        # ── Model ─────────────────────────────────────────────────────────────
-        model = build_model(cfg.model).to(device)
+        print("\nTraining InceptionTime1D (1D Model) ...")
+        model_1d = InceptionTime1D(num_classes=len(classes)).to(device)
+        thresh_1d = train_model(model_1d, train_loader, val_loader, epochs, device, classes, is_2d=False)
+        all_thresh_1d.append(thresh_1d)
 
-        # Backbone checkpoint yükle (frozen/partial-ft)
-        if needs_backbone:
-            ckpt = Path(backbone_ckpt_dir) / f"fold_{fold}_best.pt"
-            load_backbone_into_embedding_classifier(model, ckpt, device=device)
-            print(f"│  backbone yüklendi: {ckpt.name}")
+        print("\nTraining ResNet2D (2D CWT Model) ...")
+        model_2d = ResNet2D(num_classes=len(classes)).to(device)
+        thresh_2d = train_model(model_2d, train_loader, val_loader, epochs, device, classes, is_2d=True)
+        all_thresh_2d.append(thresh_2d)
 
-        tr  = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        tot = sum(p.numel() for p in model.parameters())
-        print(f"│  params: {tr/1e6:.2f}M trainable / {tot/1e6:.2f}M total")
-
-        # ── Optimizer param grupları ──────────────────────────────────────────
-        if cfg.model.name == "resnet2d" and "partial_ft" in cfg.name:
-            from models.backbones_2d import get_resnet2d_param_groups
-            pg = get_resnet2d_param_groups(
-                model,
-                lr_head   = cfg.train.lr,
-                lr_layer4 = cfg.train.lr_backbone,
-                lr_layer3 = cfg.train.lr_backbone * 0.1,
-            )
-        elif cfg.model.name == "resnet2d" and "frozen" in cfg.name:
-            from models.backbones_2d import get_resnet2d_frozen_param_groups
-            pg = get_resnet2d_frozen_param_groups(
-                model,
-                lr_head = cfg.train.lr,
-            )
-        elif _is_partial_ft(cfg):
-            pg = get_param_groups(model, cfg.train.lr, cfg.train.lr_backbone)
-        else:
-            pg = None
-
-        # ── Eğitim ───────────────────────────────────────────────────────────
-        result = train_fold(
-            model        = model,
-            train_loader = train_loader,
-            val_loader   = val_loader,
-            test_loader  = test_loader,
-            device       = device,
-            ckpt_path    = cfg.fold_ckpt(fold),
-            report_dir   = cfg.report_dir(),
-            fold         = fold,
-            class_names  = classes,
-            epochs       = epochs,
-            lr           = cfg.train.lr,
-            weight_decay = cfg.train.weight_decay,
-            use_amp      = cfg.train.use_amp,
-            tune_thr     = cfg.eval.tune_thresholds_on_val,
-            thr_steps    = cfg.eval.thr_grid_steps,
-            param_groups = pg,
+    print("\n====================================================")
+    print("Cross-Dataset Evaluation: China 12-Lead ECG Dataset")
+    print("====================================================")
+    
+    avg_thresh_1d = np.mean(all_thresh_1d, axis=0)
+    avg_thresh_2d = np.mean(all_thresh_2d, axis=0)
+    
+    try:
+        _, _, china_test_loader, china_classes = make_loaders(
+            cv_dir=china_cv_dir, npy_dir=china_npy_dir, fold=1, batch_size=64, num_workers=2, sr=500, normalize=True
         )
-        result["fold"] = fold
-        fold_results.append(result)
+    except Exception as e:
+        print(f"Warning: Could not load China data. Error: {e}")
+        return
 
-        print(f"└─ Fold {fold} tamamlandı.")
-        del model
-        torch.cuda.empty_cache()
+    def evaluate_model(model, thresh, is_2d):
+        probs, true = get_predictions(model, china_test_loader, device, is_2d)
+        probs = np.nan_to_num(probs)
+        true = np.nan_to_num(true)
+        min_classes = min(probs.shape[1], len(thresh))
+        probs, true, thresh_matched = probs[:, :min_classes], true[:, :min_classes], thresh[:min_classes]
+        
+        preds = (probs >= thresh_matched).astype(int)
+        auc = roc_auc_score(true, probs, average='macro')
+        f1 = f1_score(true, preds, average='macro', zero_division=0)
+        acc = accuracy_score(true, preds)
+        ece = expected_calibration_error(true, probs)
+        return auc, f1, acc, ece
 
-    # ── 5-fold özet ───────────────────────────────────────────────────────────
-    df = pd.DataFrame(fold_results)
+    auc_1d, f1_1d, acc_1d, ece_1d = evaluate_model(model_1d, avg_thresh_1d, is_2d=False)
+    auc_2d, f1_2d, acc_2d, ece_2d = evaluate_model(model_2d, avg_thresh_2d, is_2d=True)
 
-    save_experiment_summary(
-        fold_summaries = fold_results,
-        class_names    = classes,
-        report_dir     = cfg.report_dir(),
-        experiment     = cfg.name,
-        epochs         = epochs,
-    )
+    print(f"\n| {'Metric':<20} | {'InceptionTime1D':<15} | {'ResNet2D (CWT)':<15} |")
+    print(f"|{'-'*22}|{'-'*17}|{'-'*17}|")
+    print(f"| {'Macro AUROC':<20} | {auc_1d:<15.4f} | {auc_2d:<15.4f} |")
+    print(f"| {'Macro F1':<20} | {f1_1d:<15.4f} | {f1_2d:<15.4f} |")
+    print(f"| {'Subset Accuracy':<20} | {acc_1d:<15.4f} | {acc_2d:<15.4f} |")
+    print(f"| {'ECE':<20} | {ece_1d:<15.4f} | {ece_2d:<15.4f} |\n")
 
-    _print_summary({"experiment": cfg.name, "epochs": epochs, **{
-        f"{k}_mean": round(float(np.mean([r[k] for r in fold_results if k in r])), 4)
-        for k in ["macro_auc", "macro_f1", "subset_acc", "hamming_acc"]
-    }, **{
-        f"{k}_std": round(float(np.std([r[k] for r in fold_results if k in r], ddof=1)), 4)
-        for k in ["macro_auc", "macro_f1", "subset_acc", "hamming_acc"]
-    }})
-
-    return df
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Toplu çalıştırıcılar
-# ─────────────────────────────────────────────────────────────────────────────
-
-def run_all_end2end(
-    hz: int = 100,
-    epochs: int = 20,
-    **kw,
-) -> pd.DataFrame:
-    """3 backbone × 1 dataset."""
-    tag     = f"_{hz}hz"
-    presets = [f"resnet1d{tag}", f"seresnet1d{tag}", f"inceptiontime{tag}"]
-    return pd.concat([run(p, epochs=epochs, **kw) for p in presets], ignore_index=True)
-
-
-def run_all_frozen_heads(
-    backbone_ckpt_dir: str,
-    hz: int = 100,
-    epochs: int = 10,
-    **kw,
-) -> pd.DataFrame:
-    """Frozen backbone + 3 head."""
-    tag     = f"_frozen_{{head}}_{hz}hz"
-    presets = [f"inception_frozen_linear_{hz}hz",
-               f"inception_frozen_mlp_{hz}hz",
-               f"inception_frozen_kan_{hz}hz"]
-    return pd.concat(
-        [run(p, epochs=epochs, backbone_ckpt_dir=backbone_ckpt_dir, **kw) for p in presets],
-        ignore_index=True,
-    )
-
-
-def run_all_partial_ft(
-    backbone_ckpt_dir: str,
-    hz: int = 100,
-    epochs: int = 20,
-    **kw,
-) -> pd.DataFrame:
-    """Partial fine-tune × 2 head."""
-    presets = [f"inception_partial_ft_mlp_{hz}hz",
-               f"inception_partial_ft_kan_{hz}hz"]
-    return pd.concat(
-        [run(p, epochs=epochs, backbone_ckpt_dir=backbone_ckpt_dir, **kw) for p in presets],
-        ignore_index=True,
-    )
+if __name__ == '__main__':
+    run_experiment()
